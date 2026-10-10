@@ -3,10 +3,11 @@ package asset
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/bigfish/go_orm_1/internal/gamedata"
-	idb "github.com/bigfish/go_orm_1/internal/infra/db"
 	"github.com/bigfish/go_orm_1/internal/repo"
 	"github.com/bigfish/go_orm_1/internal/testutil/testdb"
 	"gorm.io/gorm"
@@ -56,7 +57,7 @@ func (r *fakeInventoryRepo) SaveInventoryItemInTx(_ context.Context, _ *gorm.DB,
 
 type fakeTransactionRunner struct{}
 
-func (fakeTransactionRunner) Do(_ context.Context, fn func(tx *gorm.DB) error) error {
+func (fakeTransactionRunner) Do(_ context.Context, _ string, fn func(tx *gorm.DB) error) error {
 	return fn(&gorm.DB{})
 }
 
@@ -185,7 +186,7 @@ func newRealAssetService(t *testing.T) (Service, *realAssetTestRepository, *gorm
 		t.Fatalf("create player: %v", err)
 	}
 	svc := newTestService(t, dbRepo.DBAssetRepository, dbRepo.DBAssetRepository)
-	svc.Tx = idb.NewTxManager(gdb)
+	svc.Tx = repo.NewPlayerTxManager(gdb)
 	return svc, dbRepo, gdb
 }
 
@@ -310,5 +311,50 @@ func TestApplyCostInTxConsumesMultipleAssets(t *testing.T) {
 	}
 	if len(items) != 1 || items[0].Count != 3 {
 		t.Fatalf("items = %+v, want material count 3", items)
+	}
+}
+
+// 跨节点切换的重叠窗口内，同一玩家可能有两个进程同时改金币；玩家写事务锁保证读改写不丢更新。
+func TestConcurrentGrantDoesNotLoseUpdates(t *testing.T) {
+	svc, dbRepo, _ := newRealAssetService(t)
+	ctx := context.Background()
+	const workers, grantsPerWorker = 4, 10
+
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*grantsPerWorker)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < grantsPerWorker; i++ {
+				reqID := fmt.Sprintf("concurrent-%d-%d", w, i)
+				if _, err := svc.Grant(ctx, "u1", []RewardItem{
+					{ItemID: gamedata.ItemIDGold, Count: 1},
+					{ItemID: gamedata.ItemIDBasicMaterial, Count: 1},
+				}, "test.concurrent_grant", reqID); err != nil {
+					errs <- err
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent Grant: %v", err)
+	}
+
+	player, err := dbRepo.GetByUID(ctx, "u1")
+	if err != nil {
+		t.Fatalf("GetByUID: %v", err)
+	}
+	if player.Gold != workers*grantsPerWorker {
+		t.Fatalf("gold = %d, want %d", player.Gold, workers*grantsPerWorker)
+	}
+	items, err := dbRepo.GetInventory(ctx, "u1")
+	if err != nil {
+		t.Fatalf("GetInventory: %v", err)
+	}
+	if len(items) != 1 || items[0].Count != workers*grantsPerWorker {
+		t.Fatalf("items = %+v, want material count %d", items, workers*grantsPerWorker)
 	}
 }

@@ -12,7 +12,6 @@ import (
 
 	"github.com/bigfish/go_orm_1/internal/domain/asset"
 	"github.com/bigfish/go_orm_1/internal/gamedata"
-	idb "github.com/bigfish/go_orm_1/internal/infra/db"
 	"github.com/bigfish/go_orm_1/internal/repo"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -94,7 +93,7 @@ type LevelSettleResult struct {
 type Service struct {
 	Data     *gamedata.GameData
 	Assets   asset.Service
-	Tx       idb.TxManager
+	Tx       repo.PlayerTxRunner
 	Progress repo.LevelProgressRepository
 
 	mu       sync.RWMutex
@@ -255,7 +254,7 @@ func (s *Service) SettleLevel(ctx context.Context, uid string, sessionID string,
 	}
 
 	var changes []asset.ChangeResult
-	if err := s.Tx.Do(ctx, func(tx *gorm.DB) error {
+	if err := s.Tx.Do(ctx, uid, func(tx *gorm.DB) error {
 		if s.Progress == nil {
 			return fmt.Errorf("level progress repository is nil")
 		}

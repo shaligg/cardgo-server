@@ -9,7 +9,6 @@ import (
 	"fmt"
 
 	"github.com/bigfish/go_orm_1/internal/gamedata"
-	idb "github.com/bigfish/go_orm_1/internal/infra/db"
 	"github.com/bigfish/go_orm_1/internal/repo"
 	"gorm.io/gorm"
 )
@@ -54,7 +53,7 @@ type Service struct {
 	Items         gamedata.ItemCatalog
 	PlayerRepo    repo.PlayerAssetRepository
 	InventoryRepo repo.InventoryAssetRepository
-	Tx            idb.TransactionRunner
+	Tx            repo.PlayerTxRunner
 }
 
 // Grant 发放奖励资产。
@@ -72,7 +71,7 @@ func (s Service) Grant(ctx context.Context, uid string, rewards []RewardItem, re
 	}
 
 	var out []ChangeResult
-	if err := s.Tx.Do(ctx, func(tx *gorm.DB) error {
+	if err := s.Tx.Do(ctx, uid, func(tx *gorm.DB) error {
 		var err error
 		out, err = s.ApplyRewardInTx(ctx, tx, uid, rewards, reason, reqID)
 		return err
@@ -97,7 +96,7 @@ func (s Service) Consume(ctx context.Context, uid string, costs []CostItem, reas
 	}
 
 	var out []ChangeResult
-	if err := s.Tx.Do(ctx, func(tx *gorm.DB) error {
+	if err := s.Tx.Do(ctx, uid, func(tx *gorm.DB) error {
 		var err error
 		out, err = s.ApplyCostInTx(ctx, tx, uid, costs, reason, reqID)
 		return err

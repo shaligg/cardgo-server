@@ -18,6 +18,7 @@
 
 - [独立 LoginServer 拆分](tasks/loginserver_split.md)：DONE，保留范围与验收记录；当前双进程启动、配置和运维命令见 [runbook](ops/runbook.md)。
 - [正式账号域建设](tasks/account_domain.md)：统一注册建号、设备游客、绑定用户名密码保留会话、闲置续期与撤销；外部平台后续接入，验收见任务记录。
+- [玩家写事务收尾](tasks/player_transactions.md)：DONE，统一玩家事务入口、锁后决策读取及客户端重试边界，包含真实 MySQL 并发和回滚验收。
 
 维护规则：
 

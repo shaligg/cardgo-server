@@ -8,7 +8,6 @@ import (
 
 	"github.com/bigfish/go_orm_1/internal/domain/asset"
 	"github.com/bigfish/go_orm_1/internal/gamedata"
-	idb "github.com/bigfish/go_orm_1/internal/infra/db"
 	"github.com/bigfish/go_orm_1/internal/repo"
 	"github.com/bigfish/go_orm_1/internal/testutil/testdb"
 	"gorm.io/gorm"
@@ -426,6 +425,13 @@ func TestDifferentPlayersDoNotShareBattleSessionLock(t *testing.T) {
 func newTestBattleService(t *testing.T, players repo.PlayerAssetRepository, inventory repo.InventoryAssetRepository) *Service {
 	t.Helper()
 	gdb := testdb.OpenGame(t)
+	// 资产仓储用 fake，但玩家写事务会锁 players 行，测试玩家需要先落库。
+	playerRepo := repo.NewDBPlayerRepository(gdb)
+	for _, uid := range []string{"u1", "u2"} {
+		if _, err := playerRepo.CreateIfAbsent(context.Background(), repo.Player{UID: uid, Nickname: uid, AvatarID: 1, Level: 1}); err != nil {
+			t.Fatalf("create player %s: %v", uid, err)
+		}
+	}
 	progressRepo := &repo.DBLevelProgressRepository{}
 	items, err := gamedata.NewCatalog([]gamedata.ItemConfig{
 		{ItemID: gamedata.ItemIDGold, Key: "gold", StorageType: gamedata.StoragePlayerField, StorageKey: "gold", Stackable: true},
@@ -490,7 +496,7 @@ func newTestBattleService(t *testing.T, players repo.PlayerAssetRepository, inve
 	}
 	return &Service{
 		Data:     data,
-		Tx:       idb.NewTxManager(gdb),
+		Tx:       repo.NewPlayerTxManager(gdb),
 		Progress: progressRepo,
 		Assets: asset.Service{
 			Items:         items,

@@ -134,12 +134,14 @@ func Bootstrap(ctx context.Context) (*Application, error) {
 	if err != nil {
 		return nil, err
 	}
-	assetService := asset.Service{Items: itemCatalog, PlayerRepo: assetRepo, InventoryRepo: assetRepo, Tx: idb.NewTxManager(gdb)}
+	// 玩家个人数据写事务先锁 players 行；好友、公会保留各自锁策略，仍使用通用事务。
+	playerTx := repo.NewPlayerTxManager(gdb)
+	assetService := asset.Service{Items: itemCatalog, PlayerRepo: assetRepo, InventoryRepo: assetRepo, Tx: playerTx}
 	inventoryService := inventorygame.Service{Repo: assetRepo}
 	playerService := playergame.Service{Repo: playerRepo, Assets: assetService}
-	cardService := cardgame.Service{Repo: cardRepo, Assets: assetService, Tx: idb.NewTxManager(gdb), Data: gameData}
-	battleService := &battlegame.Service{Data: gameData, Assets: assetService, Tx: idb.NewTxManager(gdb), Progress: levelProgressRepo}
-	workshopService := workshopgame.Service{Repo: workshopRepo, Assets: assetService, Tx: idb.NewTxManager(gdb), Players: playerRepo, Data: workshopData}
+	cardService := cardgame.Service{Repo: cardRepo, Assets: assetService, Tx: playerTx, Data: gameData}
+	battleService := &battlegame.Service{Data: gameData, Assets: assetService, Tx: playerTx, Progress: levelProgressRepo}
+	workshopService := workshopgame.Service{Repo: workshopRepo, Assets: assetService, Tx: playerTx, Players: playerRepo, Data: workshopData}
 	publicCore := globalcore.Core{
 		Friend: globalcore.LocalFriendService{Repo: friendRepo, Players: playerRepo, Tx: idb.NewTxManager(gdb)},
 		Guild:  globalcore.LocalGuildService{Repo: guildRepo, Players: playerRepo, Messages: chatRepo, Tx: idb.NewTxManager(gdb)},

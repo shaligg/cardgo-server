@@ -11,7 +11,6 @@ import (
 
 	"github.com/bigfish/go_orm_1/internal/domain/asset"
 	"github.com/bigfish/go_orm_1/internal/gamedata"
-	idb "github.com/bigfish/go_orm_1/internal/infra/db"
 	"github.com/bigfish/go_orm_1/internal/repo"
 	"gorm.io/gorm"
 )
@@ -39,7 +38,7 @@ var (
 type Service struct {
 	Repo   repo.CardRepository
 	Assets asset.Service
-	Tx     idb.TxManager
+	Tx     repo.PlayerTxRunner
 	Data   *gamedata.GameData
 }
 
@@ -134,7 +133,7 @@ func (s Service) UpgradeCard(ctx context.Context, uid string, cardID int64, reqI
 	var costs []asset.CostItem
 	var card repo.PlayerCard
 	var player *repo.Player
-	if err := s.Tx.Do(ctx, func(tx *gorm.DB) error {
+	if err := s.Tx.Do(ctx, uid, func(tx *gorm.DB) error {
 		current, err := s.Repo.GetCardInTx(ctx, tx, uid, cardID)
 		if err != nil {
 			return err

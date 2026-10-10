@@ -11,7 +11,6 @@ import (
 
 	"github.com/bigfish/go_orm_1/internal/domain/asset"
 	"github.com/bigfish/go_orm_1/internal/gamedata"
-	idb "github.com/bigfish/go_orm_1/internal/infra/db"
 	"github.com/bigfish/go_orm_1/internal/repo"
 	"gorm.io/gorm"
 )
@@ -35,8 +34,8 @@ var (
 type Service struct {
 	Repo   repo.WorkshopRepository
 	Assets asset.Service
-	Tx     idb.TxManager
-	// Players 用于读取影响离线收益的玩家等级；为空时按 1 级兜底。
+	Tx     repo.PlayerTxRunner
+	// Players 用于总览预览读取等级，为空时按 1 级展示；领取使用事务绑定的玩家仓储。
 	Players repo.PlayerRepository
 	Data    *gamedata.WorkshopData
 	// Now 是可替换时间源，主要用于离线收益单元测试。
@@ -139,7 +138,7 @@ func (s Service) UpgradeFacility(ctx context.Context, uid string, facilityID str
 	var costs []asset.CostItem
 	var facility repo.PlayerFacility
 	var player *repo.Player
-	if err := s.Tx.Do(ctx, func(tx *gorm.DB) error {
+	if err := s.Tx.Do(ctx, uid, func(tx *gorm.DB) error {
 		current, err := s.Repo.GetFacilityInTx(ctx, tx, uid, facilityID)
 		create := errors.Is(err, repo.ErrPlayerFacilityNotFound)
 		if err != nil && !create {
@@ -189,6 +188,9 @@ func (s Service) UpgradeFacility(ctx context.Context, uid string, facilityID str
 }
 
 // ClaimOfflineReward 领取当前累计的离线收益。
+//
+// 领取时间和玩家等级决定“是否可领、可领多少”，必须在玩家锁之后用同一事务读取；
+// 跨节点切换的重叠窗口内两次领取会串行执行，后一次读到已推进的领取时间，不会重复发奖。
 func (s Service) ClaimOfflineReward(ctx context.Context, uid string, reqID string) (OfflineRewardClaimResult, error) {
 	if s.Repo == nil {
 		return OfflineRewardClaimResult{}, fmt.Errorf("workshop repository is nil")
@@ -196,20 +198,28 @@ func (s Service) ClaimOfflineReward(ctx context.Context, uid string, reqID strin
 	if reqID == "" {
 		return OfflineRewardClaimResult{}, repo.ErrInvalidReqID
 	}
-	workshop, err := s.getOrCreateWorkshop(ctx, uid)
-	if err != nil {
+	// 默认工坊是幂等创建，放在事务外，事务内只读取已存在的工坊行。
+	if _, err := s.getOrCreateWorkshop(ctx, uid); err != nil {
 		return OfflineRewardClaimResult{}, err
 	}
-	preview, err := s.buildOfflineRewardPreview(ctx, workshop)
-	if err != nil {
-		return OfflineRewardClaimResult{}, err
-	}
-	effectiveSeconds := effectiveOfflineSeconds(preview.OfflineSeconds)
-	claimedAt := s.now().Unix()
-	rewards := offlineRewardItems(preview.Gold, preview.BasicMaterial)
-
+	var preview OfflineRewardPreview
+	var effectiveSeconds int64
+	var claimedAt int64
+	var rewards []asset.RewardItem
 	var player *repo.Player
-	if err := s.Tx.Do(ctx, func(tx *gorm.DB) error {
+	if err := s.Tx.Do(ctx, uid, func(tx *gorm.DB) error {
+		workshop, err := s.Repo.GetWorkshopInTx(ctx, tx, uid)
+		if err != nil {
+			return err
+		}
+		currentPlayer, err := repo.NewDBPlayerRepository(tx).GetByUID(ctx, uid)
+		if err != nil {
+			return err
+		}
+		claimedAt = s.now().Unix()
+		preview = offlineRewardPreview(claimedAt-workshop.LastOfflineRewardAt, currentPlayer.Level)
+		effectiveSeconds = effectiveOfflineSeconds(preview.OfflineSeconds)
+		rewards = offlineRewardItems(preview.Gold, preview.BasicMaterial)
 		if len(rewards) > 0 {
 			results, err := s.Assets.ApplyRewardInTx(ctx, tx, uid, rewards, "workshop.claim_offline_reward", reqID)
 			if err != nil {
@@ -279,27 +289,38 @@ func (s Service) buildUpgradeResult(facility repo.PlayerFacility, costs []asset.
 }
 
 func (s Service) buildOfflineRewardPreview(ctx context.Context, workshop repo.PlayerWorkshop) (OfflineRewardPreview, error) {
-	offlineSeconds := s.now().Unix() - workshop.LastOfflineRewardAt
+	playerLevel, err := s.playerLevel(ctx, workshop.UID)
+	if err != nil {
+		return OfflineRewardPreview{}, err
+	}
+	return offlineRewardPreview(s.now().Unix()-workshop.LastOfflineRewardAt, playerLevel), nil
+}
+
+// playerLevel 读取影响离线收益倍率的玩家等级；未配置玩家仓储时按 1 级兜底。
+func (s Service) playerLevel(ctx context.Context, uid string) (int, error) {
+	if s.Players == nil {
+		return 1, nil
+	}
+	player, err := s.Players.GetByUID(ctx, uid)
+	if err != nil {
+		return 0, err
+	}
+	return player.Level, nil
+}
+
+// offlineRewardPreview 按离线时长和玩家等级计算离线收益，总览和领取共用。
+func offlineRewardPreview(offlineSeconds int64, playerLevel int) OfflineRewardPreview {
 	if offlineSeconds < 0 {
 		offlineSeconds = 0
 	}
 	preview := OfflineRewardPreview{OfflineSeconds: offlineSeconds}
 	effectiveSeconds := effectiveOfflineSeconds(offlineSeconds)
 	if effectiveSeconds <= 0 {
-		return preview, nil
-	}
-
-	playerLevel := 1
-	if s.Players != nil {
-		player, err := s.Players.GetByUID(ctx, workshop.UID)
-		if err != nil {
-			return OfflineRewardPreview{}, err
-		}
-		playerLevel = player.Level
+		return preview
 	}
 	preview.Gold = int64(playerLevel) * baseOfflineGoldPerHour * effectiveSeconds / 3600
 	preview.BasicMaterial = baseOfflineMaterialPerHour * effectiveSeconds / 3600
-	return preview, nil
+	return preview
 }
 
 func offlineRewardItems(gold int64, basicMaterial int64) []asset.RewardItem {

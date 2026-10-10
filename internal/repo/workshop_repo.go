@@ -34,6 +34,22 @@ func (r *DBWorkshopRepository) GetWorkshop(ctx context.Context, uid string) (Pla
 	return PlayerWorkshop{}, fmt.Errorf("query player workshop: %w", err)
 }
 
+// GetWorkshopInTx 在外部事务中查询玩家工坊基础数据。
+func (r *DBWorkshopRepository) GetWorkshopInTx(ctx context.Context, tx *gorm.DB, uid string) (PlayerWorkshop, error) {
+	if tx == nil {
+		return PlayerWorkshop{}, fmt.Errorf("transaction is nil")
+	}
+	var row model.PlayerWorkshop
+	err := tx.WithContext(ctx).Where("uid = ?", uid).Take(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return PlayerWorkshop{}, ErrPlayerWorkshopNotFound
+	}
+	if err != nil {
+		return PlayerWorkshop{}, fmt.Errorf("query player workshop: %w", err)
+	}
+	return toDomainPlayerWorkshop(row), nil
+}
+
 // CreateWorkshopIfAbsent 幂等创建业务层给出的默认工坊，并返回最终数据。
 func (r *DBWorkshopRepository) CreateWorkshopIfAbsent(ctx context.Context, workshop PlayerWorkshop) (PlayerWorkshop, error) {
 	row := model.PlayerWorkshop{

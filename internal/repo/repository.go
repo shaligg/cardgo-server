@@ -216,6 +216,7 @@ type PlayerFacility struct {
 // WorkshopRepository 定义工坊总览需要的持久化能力。
 type WorkshopRepository interface {
 	GetWorkshop(ctx context.Context, uid string) (PlayerWorkshop, error)
+	GetWorkshopInTx(ctx context.Context, tx *gorm.DB, uid string) (PlayerWorkshop, error)
 	CreateWorkshopIfAbsent(ctx context.Context, workshop PlayerWorkshop) (PlayerWorkshop, error)
 	GetFacilities(ctx context.Context, uid string) ([]PlayerFacility, error)
 	GetFacilityInTx(ctx context.Context, tx *gorm.DB, uid string, facilityID string) (PlayerFacility, error)

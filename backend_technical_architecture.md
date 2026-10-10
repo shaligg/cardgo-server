@@ -729,7 +729,11 @@ MVP 固定使用 HMAC-SHA256：
 - 一个 UID 同时只允许归属一个 GameServer，同一 UID 的普通业务请求由 Dispatcher 串行执行。
 - 在线玩家资产必须由归属 GameServer 写入；GlobalServer、GM 和其他节点不能绕过归属节点并发修改在线玩家资产。
 - GlobalServer 的奖励通过邮件、待领取记录或明确的交付任务进入玩家主链路，不直接并发更新在线玩家余额。
-- 数据库事务用于保证资产、玩法状态和流水共同提交，不额外为不存在的跨节点并发增加行锁。
+- 数据库事务用于保证资产、玩法状态和流水共同提交。
+- 归属切换时旧节点可能仍有已开始的写事务在执行，新旧节点会对同一 UID 产生短暂重叠。玩家个人数据写事务统一通过 `repo.PlayerTxRunner.Do(ctx, uid, fn)` 进入：事务第一条语句对 `players` 行执行 `SELECT ... FOR UPDATE`，所有遵守该入口的同一 UID 写事务在数据库层串行，不同 UID 不争用这把玩家行锁。
+- `fn` 内用于业务判断的数据（领取时间、领奖标记、等级、余额等）必须使用同一个 `tx` 在加锁后读取，不能复用事务外读到的旧值；持锁期间不得调用 Redis、RPC 等外部服务。
+- 好友、公会等公共域事务不使用该入口，继续使用通用 `TxManager` 和各自锁策略；需要锁多个玩家时按 UID 排序后逐个 `LockByUID`，保持固定顺序。账号库事务不涉及玩家行，同样使用通用 `TxManager`。
+- 行锁防止并发覆盖，不提供请求幂等：已领取标记、首通标记等必须锁后读取并判断；离线收益通过锁后读取、推进领取时间，防止同一时段重复计奖。升级、购买等可重复操作即使串行仍可能执行两次。客户端按 19.3.2 处理重连，不自动重放跨节点的未确认写请求；这不是服务端跨节点幂等保证，业务订单类操作仍需自己的唯一标识和去重规则。
 
 ### 7.4 断线流程
 1. 连接断开
@@ -2140,8 +2144,9 @@ MVP 只使用协议 Envelope 中的业务心跳，不再额外维护一套 WebSo
 1. 同一客户端同一时刻只能存在一个重连流程，多个请求超时不得分别创建 WebSocket。
 2. 关闭或废弃旧 WebSocket，重新向 LoginService 获取 `enter_ticket`，再连接登录服分配的目标 GameServer。
 3. 首次重连在 `0~1s` 随机抖动后执行，降低大量客户端同时重连对 LoginService 的冲击。
-4. 重连成功后，只对未确认请求按原发送顺序重试一次，并复用原请求标识。
-5. 同一请求在重连后再次超时，不再触发循环重连，直接结束请求并提示服务暂时不可用。
+4. 重连成功后，若仍连到原 GameServer，可对未确认请求按原发送顺序重试一次，并复用原请求标识；原节点 `CommandCache` 命中时返回已处理结果。缓存过期、淘汰或进程重启后可能重新执行，同一 `server_id` 不代表缓存仍在；当前接受这类有限缓存的残余风险，不承诺持久幂等。
+5. 重连到其他 GameServer 时，不自动重放未确认的写请求（包括购买、升级、领奖），只重新查询相关状态并刷新界面；纯查询请求可重新发起。旧节点已经开始的事务可能仍会完成，因此“查到状态未变化”不能证明旧请求未执行，“状态已变化”也不能证明特定请求成功。结果仍不确定时按未知结果处理，不根据一次查询自动补发原写请求；玩家后续主动操作是新请求，不视为原请求重试。
+6. 同一请求在重连后再次超时，不再触发循环重连，直接结束请求并提示服务暂时不可用。
 
 客户端收到服务端 `kick` 时，停止自动重连，提示被顶号或踢下线，等待玩家主动操作。顶号后旧 session_token 在新密码登录已提交时失效；再次进入收到 `AUTH_INVALID` 后清除旧令牌，重新验证密码。普通 Socket 错误或关闭、设备网络切换、App 回到前台后确认旧连接不可用时，不等待业务请求的 `10s`，进入全局重连流程；连接关闭不能覆盖已经收到的 kick 状态。
 
@@ -2168,7 +2173,9 @@ MVP 只使用协议 Envelope 中的业务心跳，不再额外维护一套 WebSo
         |
         +-- 10s 超时且没有任何消息 ----> 全局重连
                                              |
-                                             +-- 成功 -> 原请求标识重试一次
+                                             +-- 成功，同一节点 -> 原请求标识重试一次
+                                             |
+                                             +-- 成功，换了节点 -> 查询刷新，不自动重放写请求
                                              |
                                              +-- 失败 -> 1s/2s/5s/10s 退避
 ```
@@ -2431,7 +2438,7 @@ sequenceDiagram
     participant DB as DB
     participant MT as Metrics
     participant AS as AssetService
-	participant TX as TxManager
+	participant TX as PlayerTxManager
 
     C->>GW: biz_req(envelope.op_code=1002, payload={uid?,delta,req_id})
     GW->>GW: decode + basic validate + inbound rate limit
@@ -2444,8 +2451,9 @@ sequenceDiagram
     BR->>H: handlers[op_code]
     H->>SVC: AddGold(uid, delta, req_id)
     SVC->>AS: Grant(uid, RewardItem{item_id=1,count=delta}, reason, req_id)
-	AS->>TX: Do(ctx)
+	AS->>TX: Do(ctx, uid)
 	TX->>DB: BEGIN
+	TX->>DB: SELECT players FOR UPDATE
 	AS->>REPO: GetPlayerAssetInTx(tx, uid)
 	REPO->>DB: SELECT player
 	DB-->>AS: current player

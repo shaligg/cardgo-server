@@ -7,7 +7,6 @@ import (
 
 	"github.com/bigfish/go_orm_1/internal/domain/asset"
 	"github.com/bigfish/go_orm_1/internal/gamedata"
-	idb "github.com/bigfish/go_orm_1/internal/infra/db"
 	"github.com/bigfish/go_orm_1/internal/repo"
 	"github.com/bigfish/go_orm_1/internal/testutil/testdb"
 )
@@ -71,8 +70,8 @@ func newTestCardService(t *testing.T) (Service, *cardTestRepository) {
 	if err != nil {
 		t.Fatalf("NewGameData: %v", err)
 	}
-	assets := asset.Service{Items: items, PlayerRepo: dbRepo.DBAssetRepository, InventoryRepo: dbRepo.DBAssetRepository, Tx: idb.NewTxManager(db)}
-	return Service{Repo: dbRepo.DBCardRepository, Assets: assets, Tx: idb.NewTxManager(db), Data: data}, dbRepo
+	assets := asset.Service{Items: items, PlayerRepo: dbRepo.DBAssetRepository, InventoryRepo: dbRepo.DBAssetRepository, Tx: repo.NewPlayerTxManager(db)}
+	return Service{Repo: dbRepo.DBCardRepository, Assets: assets, Tx: repo.NewPlayerTxManager(db), Data: data}, dbRepo
 }
 
 func TestGetCardsCreatesDefaultCards(t *testing.T) {
