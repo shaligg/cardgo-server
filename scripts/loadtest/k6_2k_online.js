@@ -1,6 +1,6 @@
 import http from 'k6/http';
 import ws from 'k6/ws';
-import { check } from 'k6';
+import { check, sleep } from 'k6';
 import { Counter, Rate, Trend } from 'k6/metrics';
 
 const SCENARIO = (__ENV.SCENARIO || 'S2').toUpperCase();
@@ -21,10 +21,18 @@ const wsSessionLife = new Trend('ws_session_lifetime_ms');
 
 const wsErrorEvents = new Counter('ws_error_events');
 const wsServerFullEvents = new Counter('ws_server_full_events');
+const enterUnavailableEvents = new Counter('enter_unavailable_events');
 const wsBizSent = new Counter('ws_biz_sent_total');
 const wsBizAcked = new Counter('ws_biz_acked_total');
 
 const scenarioCfg = buildScenarioConfig(SCENARIO);
+
+// k6 为每个 VU 保留独立状态；重连沿用账号令牌，不重复注册或密码登录。
+let registered = false;
+let sessionToken = '';
+let retryDelay = 1;
+let retryAfter = 0;
+let kicked = false;
 
 export const options = {
   scenarios: {
@@ -40,10 +48,19 @@ export const options = {
 };
 
 export default function () {
+  if (kicked) {
+    sleep(30);
+    return;
+  }
+  retryAfter = 0;
+  wsServerFullEvents.add(0);
+  enterUnavailableEvents.add(0);
+  wsBizAcked.add(0);
   const account = `k6_${SCENARIO.toLowerCase()}_${__VU}`;
-  const loginRes = login(account);
+  const loginRes = enterGame(account);
   if (!loginRes.ok) {
-    loginOk.add(false);
+    if (SCENARIO !== 'S3' || !loginRes.unavailable) loginOk.add(false);
+    waitBeforeRetry();
     return;
   }
   loginOk.add(true);
@@ -105,6 +122,12 @@ export default function () {
         return;
       }
 
+      if (msg.type === 'kick') {
+        kicked = true;
+        socket.close();
+        return;
+      }
+
       if (msg.type === 'error') {
         wsErrorEvents.add(1);
         return;
@@ -153,8 +176,6 @@ export default function () {
     }, scenarioCfg.socketLiveMs);
   });
 
-  wsConnectOk.add(wsRes && wsRes.status === 101);
-
   if (wsRes && wsRes.status !== 101 && containsServerFull(wsRes.body)) {
     sawServerFull = true;
     wsServerFullEvents.add(1);
@@ -166,44 +187,53 @@ export default function () {
     }
   }
 
-  authOk.add(authSucceeded);
+  // S3 的明确满载是准入结果，不重复计为 WS 连接或验票故障。
+  if (SCENARIO !== 'S3' || !sawServerFull) {
+    wsConnectOk.add(Boolean(wsRes && wsRes.status === 101));
+    authOk.add(authSucceeded);
+  }
   wsSessionLife.add(Date.now() - sessionStartMs);
 
   if (SCENARIO !== 'S3' && sawServerFull) {
     wsErrorEvents.add(1);
   }
+  if (authSucceeded) retryDelay = 1;
+  waitBeforeRetry();
 }
 
-function login(account) {
+function enterGame(account) {
   const payload = { account, password: PASSWORD };
-  const params = { headers: { 'Content-Type': 'application/json' }, tags: { endpoint: 'login', scenario: SCENARIO } };
-  const registered = http.post(`${API_BASE}/api/register`, JSON.stringify(payload), params);
-  if (registered.status !== 200 && registered.status !== 409) return { ok: false };
-  const authenticated = http.post(`${API_BASE}/api/login`, JSON.stringify(payload), params);
-  if (authenticated.status !== 200) return { ok: false };
-  let session;
-  try { session = JSON.parse(authenticated.body).data; } catch (e) { return { ok: false }; }
-  if (!session || !session.session_token) return { ok: false };
+  if (!registered) {
+    const res = http.post(`${API_BASE}/api/register`, JSON.stringify(payload), {
+      headers: { 'Content-Type': 'application/json' }, tags: { endpoint: 'register', scenario: SCENARIO },
+    });
+    const body = apiBody(res);
+    registered = (res.status === 200 && body.code === 0) || (res.status === 409 && body.code === 'ACCOUNT_UNAVAILABLE');
+    if (!registered) return { ok: false };
+  }
+  if (!sessionToken) {
+    const res = http.post(`${API_BASE}/api/login`, JSON.stringify(payload), {
+      headers: { 'Content-Type': 'application/json' }, tags: { endpoint: 'login', scenario: SCENARIO },
+    });
+    const body = apiBody(res);
+    if (res.status !== 200 || body.code !== 0 || !body.data || !body.data.session_token) return { ok: false };
+    sessionToken = body.data.session_token;
+  }
   const res = http.post(`${API_BASE}/api/enter`, '{}', {
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.session_token}` },
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sessionToken}` },
     tags: { endpoint: 'enter', scenario: SCENARIO },
   });
 
-  const ok = check(res, {
-    'login http status is 200': (r) => r.status === 200,
-  });
-  if (!ok) {
-    return { ok: false };
+  const body = apiBody(res);
+  if (res.status === 401 && (body.code === 'AUTH_INVALID' || body.code === 'AUTH_EXPIRED')) {
+    sessionToken = '';
   }
-
-  let body = null;
-  try {
-    body = JSON.parse(res.body);
-  } catch (e) {
-    return { ok: false };
+  if (res.status === 503 && body.code === 'NO_AVAILABLE_NODE') {
+    enterUnavailableEvents.add(1);
+    return { ok: false, unavailable: true };
   }
-
-  if (body.code !== 0 || !body.data || !body.data.ws_addr || !body.data.enter_ticket) {
+  if (!check(res, { 'enter http status is 200': (r) => r.status === 200 }) ||
+      body.code !== 0 || !body.data || !body.data.ws_addr || !body.data.enter_ticket) {
     return { ok: false };
   }
 
@@ -212,6 +242,21 @@ function login(account) {
     wsAddr: body.data.ws_addr,
     ticket: body.data.enter_ticket,
   };
+}
+
+function apiBody(res) {
+  if (res.status === 429 && res.headers) {
+    const raw = res.headers['Retry-After'] || res.headers['retry-after'];
+    const seconds = Number(raw);
+    const delay = Number.isFinite(seconds) ? seconds : (Date.parse(raw) - Date.now()) / 1000;
+    if (Number.isFinite(delay)) retryAfter = Math.max(retryAfter, delay);
+  }
+  try { return JSON.parse(res.body) || {}; } catch (e) { return {}; }
+}
+
+function waitBeforeRetry() {
+  sleep(Math.max(retryAfter, Math.min(30, retryDelay * (1 + Math.random() * 0.2))));
+  retryDelay = Math.min(30, retryDelay * 2);
 }
 
 function buildScenarioConfig(name) {
@@ -252,9 +297,10 @@ function buildScenarioConfig(name) {
 function buildThresholds(name) {
   if (name === 'S3') {
     return {
+      ws_biz_acked_total: ['count>0'],
+      login_ok_rate: ['rate>=0.999'],
       ws_auth_ok_rate: ['rate>=0.900'],
       ws_connect_ok_rate: ['rate>=0.900'],
-      ws_server_full_events: ['count>0'],
     };
   }
 

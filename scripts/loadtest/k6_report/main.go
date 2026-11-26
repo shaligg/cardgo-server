@@ -21,9 +21,11 @@ type scenarioResult struct {
 	WSConnectOKRate  float64
 	WSAuthOKRate     float64
 	WSBizAckOKRate   float64
+	WSBizAcked       float64
 	WSBizRTTP95      float64
 	WSBizRTTP99      float64
 	WSServerFull     float64
+	EnterUnavailable float64
 	AvailableMetrics map[string]bool
 }
 
@@ -99,9 +101,11 @@ func loadScenario(name string, path string) (scenarioResult, error) {
 		WSConnectOKRate:  coalesce(m("ws_connect_ok_rate", "value"), m("ws_connect_ok_rate", "rate")),
 		WSAuthOKRate:     coalesce(m("ws_auth_ok_rate", "value"), m("ws_auth_ok_rate", "rate")),
 		WSBizAckOKRate:   coalesce(m("ws_biz_ack_ok_rate", "value"), m("ws_biz_ack_ok_rate", "rate")),
+		WSBizAcked:       coalesce(m("ws_biz_acked_total", "count"), m("ws_biz_acked_total", "value")),
 		WSBizRTTP95:      m("ws_biz_rtt_ms", "p(95)"),
 		WSBizRTTP99:      m("ws_biz_rtt_ms", "p(99)"),
 		WSServerFull:     coalesce(m("ws_server_full_events", "count"), m("ws_server_full_events", "value")),
+		EnterUnavailable: coalesce(m("enter_unavailable_events", "count"), m("enter_unavailable_events", "value"), 0),
 		AvailableMetrics: avail,
 	}, nil
 }
@@ -116,11 +120,11 @@ func buildMarkdown(results []scenarioResult, missing []string) string {
 	b.WriteString("\n")
 
 	b.WriteString("## Scenario Metrics\n\n")
-	b.WriteString("| Scenario | login_ok_rate | ws_connect_ok_rate | ws_auth_ok_rate | ws_biz_ack_ok_rate | ws_biz_rtt_p95(ms) | ws_biz_rtt_p99(ms) | ws_server_full_events |\n")
-	b.WriteString("|---|---:|---:|---:|---:|---:|---:|---:|\n")
+	b.WriteString("| Scenario | login_ok_rate | ws_connect_ok_rate | ws_auth_ok_rate | ws_biz_ack_ok_rate | ws_biz_rtt_p95(ms) | ws_biz_rtt_p99(ms) | ws_server_full_events | enter_unavailable_events |\n")
+	b.WriteString("|---|---:|---:|---:|---:|---:|---:|---:|---:|\n")
 	for _, r := range results {
 		b.WriteString(fmt.Sprintf(
-			"| %s | %s | %s | %s | %s | %s | %s | %s |\n",
+			"| %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
 			r.Name,
 			formatRate(r.LoginOKRate),
 			formatRate(r.WSConnectOKRate),
@@ -129,6 +133,7 @@ func buildMarkdown(results []scenarioResult, missing []string) string {
 			formatFloat(r.WSBizRTTP95),
 			formatFloat(r.WSBizRTTP99),
 			formatFloat(r.WSServerFull),
+			formatFloat(r.EnterUnavailable),
 		))
 	}
 	b.WriteString("\n")
@@ -143,6 +148,10 @@ func buildMarkdown(results []scenarioResult, missing []string) string {
 		if len(failed) > 0 {
 			result = "FAIL"
 			failedText = strings.Join(failed, "; ")
+		} else if r.Name == "S3" && r.WSServerFull == 0 && r.EnterUnavailable > 0 {
+			// 无可用节点也可能由离线或 drain 引起，不能仅凭此判断已达到容量上限。
+			result = "REVIEW"
+			failedText = "NO_AVAILABLE_NODE only: verify healthy, non-draining node at connection limit"
 		}
 		b.WriteString(fmt.Sprintf("| %s | %s | %s |\n", r.Name, result, failedText))
 	}
@@ -150,7 +159,8 @@ func buildMarkdown(results []scenarioResult, missing []string) string {
 
 	b.WriteString("## Thresholds\n\n")
 	b.WriteString("- S1/S2: login>=99.9%, ws_connect>=99.5%, ws_auth>=99.9%, ws_biz_ack>=99.0%, ws_biz_rtt_p95<50ms, ws_biz_rtt_p99<120ms, ws_server_full=0\n")
-	b.WriteString("- S3: ws_connect>=90%, ws_auth>=90%, ws_server_full>0\n")
+	b.WriteString("- S3: login>=99.9% (excludes NO_AVAILABLE_NODE), ws_connect>=90%, ws_auth>=90% (exclude explicit WS full rejection), ws_biz_acked>0, ws_server_full+enter_unavailable>0\n")
+	b.WriteString("- S3 REVIEW requires node health, drain state and peak connection evidence. Script gates alone do not establish sustained capacity or process stability.\n")
 
 	return b.String()
 }
@@ -158,6 +168,14 @@ func buildMarkdown(results []scenarioResult, missing []string) string {
 func evaluate(r scenarioResult) []string {
 	failed := make([]string, 0)
 	if r.Name == "S3" {
+		if isNaN(r.WSBizAcked) || r.WSBizAcked <= 0 {
+			failed = append(failed, "ws_biz_acked_total missing or zero")
+		}
+		if isNaN(r.LoginOKRate) {
+			failed = append(failed, "login_ok_rate missing")
+		} else if r.LoginOKRate < 0.999 {
+			failed = append(failed, "login_ok_rate<99.9%")
+		}
 		if isNaN(r.WSConnectOKRate) {
 			failed = append(failed, "ws_connect_ok_rate missing")
 		}
@@ -173,8 +191,8 @@ func evaluate(r scenarioResult) []string {
 		if !isNaN(r.WSAuthOKRate) && r.WSAuthOKRate < 0.90 {
 			failed = append(failed, "ws_auth_ok_rate<90%")
 		}
-		if !isNaN(r.WSServerFull) && r.WSServerFull <= 0 {
-			failed = append(failed, "ws_server_full_events<=0")
+		if !isNaN(r.WSServerFull) && r.WSServerFull+r.EnterUnavailable <= 0 {
+			failed = append(failed, "ws_server_full_events+enter_unavailable_events<=0")
 		}
 		return failed
 	}

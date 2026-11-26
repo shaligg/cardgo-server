@@ -78,7 +78,7 @@ LOGIN_SPLIT_TEST_DB_DSN='game_test:password@tcp(127.0.0.1:3306)/game_test?charse
 - Local API endpoint reachable: `http://127.0.0.1:8080`
 - WS endpoint reachable: `ws://127.0.0.1:8081/ws`
 
-账号 API 按真实来源 IP 限流，k6 不再伪造 client_ip。压测前在隔离 LoginServer 配置中按负载调整 requests_per_minute，并明确记录；不要修改生产限制来跑压测。PASSWORD 必须符合当前注册规则。脚本现在包含注册/登录/进入成本，不能直接与旧 Demo 登录耗时作等价比较。
+账号 API 按真实来源 IP 限流，k6 不伪造 client_ip。压测前在隔离 LoginServer 配置中按负载调整 requests_per_minute，并明确记录；不要修改生产限制来跑压测。PASSWORD 必须符合当前注册规则。每个 VU 注册成功或确认账号已存在后不再注册，保存 session_token 用于后续进入；只有 AUTH_INVALID/AUTH_EXPIRED 才清除令牌并重新密码登录。网络错误、429、503 保留令牌，失败按 1~30 秒指数退避并带少量随机抖动，429 遵守 Retry-After；已连接后的再次进入至少等待 1 秒，收到 kick 后停止该 VU 自动重连。首次注册/登录仍计入负载，不能与旧 Demo 登录耗时直接比较。
 
 默认正式阶段以本表和 `scripts/loadtest/k6_2k_online.js` 为唯一口径：
 
@@ -105,15 +105,18 @@ LOGIN_SPLIT_TEST_DB_DSN='game_test:password@tcp(127.0.0.1:3306)/game_test?charse
 ### 3.6 Generate Unified Result
 - `go run ./scripts/loadtest/k6_report -s1 reports/k6_s1_summary.json -s2 reports/k6_s2_summary.json -s3 reports/k6_s3_summary.json -out reports/k6_gate_report.md`
 
+S3 必须生成报告并核对服务端峰值连接数。k6 阈值检查请求成功率并要求至少一次业务回包，防止空样本显示成功；报告另外检查拒绝事件。仅出现 NO_AVAILABLE_NODE 时结果为 REVIEW，不能据此认定满载：需确认目标节点健康、非 drain，且拒绝期间已达到配置连接上限；缺少证据不能验收通过。
+
 ## 4. Key Metrics to Verify
 
 ### 4.1 k6 metrics
-- `login_ok_rate`
+- `login_ok_rate`（取得入场票的成功率；S3 的 NO_AVAILABLE_NODE 单独计数，不作为认证失败）
 - `ws_connect_ok_rate`
 - `ws_auth_ok_rate`
 - `ws_biz_ack_ok_rate`
 - `ws_biz_rtt_ms` (P95/P99)
-- `ws_server_full_events` (S3 must be `> 0`)
+- `ws_server_full_events`（仅 WS 层明确返回 SERVER_FULL）
+- `enter_unavailable_events`（仅 /api/enter 返回 503 NO_AVAILABLE_NODE；普通 503 不计入）
 
 ### 4.2 Server metrics (`/metricsz`)
 - `ws_connections`
@@ -170,9 +173,12 @@ go run ./scripts/monitoring/metrics_dashboard \
 - `ws_server_full_events == 0`
 
 - S3:
+- `ws_biz_acked_total > 0`（必须存在真实业务回包）
+- `login_ok_rate >= 99.9%`（排除单独记录的 NO_AVAILABLE_NODE）
 - `ws_connect_ok_rate >= 90%`
 - `ws_auth_ok_rate >= 90%`
-- `ws_server_full_events > 0`
+- `ws_server_full_events + enter_unavailable_events > 0`；S3 的明确 WS 满载拒绝单独计数，不重复作为连接/鉴权故障样本。
+- 仅 enter_unavailable_events > 0 时报告为 REVIEW；结合拒绝期间节点健康、drain 状态和峰值连接数完成容量验收。k6 退出码或报告中的脚本门槛 PASS 均不能替代持续在线、资源和进程稳定性证据。
 - service process keeps running (no crash)
 
 ## 6. Drain
